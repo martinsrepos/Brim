@@ -141,6 +141,11 @@ final class LiveActivityMonitor {
             return true
         }
         for index in list.indices {
+            if case .general(var g) = list[index].display, g.titleTemplate != nil || g.subtitleTemplate != nil,
+               g.refill(at: now) {
+                list[index].display = .general(g)
+                changed = true
+            }
             let stale = list[index].staleDate.map { $0 <= now } ?? false
             if list[index].isStale != stale {
                 list[index].isStale = stale
@@ -157,6 +162,9 @@ final class LiveActivityMonitor {
         let now = Date()
         var list: [ExternalActivity] = []
         for row in rows {
+            // macOS 27.3's own activities for what Brim already shows (the
+            // song, a call, AirDrop): left out, so nothing shows twice.
+            if row.device == nil, Self.shownByBrim(row.requester) { continue }
             guard var activity = Self.parse(row) else { continue }
             if let end = activity.endDate, end <= now { continue }
             activity.isStale = activity.staleDate.map { $0 <= now } ?? false
@@ -300,6 +308,10 @@ final class LiveActivityMonitor {
         let state = embedded(content?["contentState"]) ?? embedded(payload["contentState"])
         let attributes = embedded(request["attributesData"])
 
+        if row.requester == "com.apple.mobiletimerd",
+           let timer = clockTimer(row, state: state, attributes: attributes, relevance: number(content?["relevanceScore"]) ?? 0) {
+            return timer
+        }
         let appName = row.appName ?? AppLocator.url(for: row.requester)
             .map { FileManager.default.displayName(atPath: $0.path).replacingOccurrences(of: ".app", with: "") }
             ?? row.requester.split(separator: ".").last.map(String.init) ?? "App"
@@ -315,6 +327,61 @@ final class LiveActivityMonitor {
         activity.alert = alert(in: payload)
         if case .general = activity.display { activity.tint = tint(state: state, attributes: attributes) }
         return activity
+    }
+
+    /// Apple's own Live Activities for things Brim has its own view of: the
+    /// player (Music, Now Playing), calls (FaceTime) and AirDrop.
+    static func shownByBrim(_ requester: String) -> Bool {
+        let id = requester.lowercased()
+        let prefixes = ["com.apple.music", "com.apple.mediaremote", "com.apple.nowplaying", "com.apple.facetime",
+                        "com.apple.telephonyutilities", "com.apple.sharingd", "com.apple.airdrop"]
+        return prefixes.contains { id == $0 || id.hasPrefix($0 + ".") || id.hasPrefix($0) }
+    }
+
+    /// A timer from the Mac's Clock app (macOS 27.3 and later): macOS's timer
+    /// service sends it, so it gets Clock's name and icon, and a countdown to
+    /// when it rings, with a ring that empties.
+    private static func clockTimer(_ row: Row, state: Any?, attributes: Any?, relevance: Double) -> ExternalActivity? {
+        let live = state as? [String: Any]
+        let fixed = (attributes as? [String: Any])?["context"] as? [String: Any]
+        func value(_ key: String) -> Any? { live?[key] ?? fixed?[key] }
+        guard let fire = number(value("fireDate")).flatMap(date) else { return nil }
+        let duration = number(value("duration")) ?? 0
+        let remaining = number(value("remainingTime")) ?? fire.timeIntervalSinceNow
+        let label = (value("title") as? String).map(clean).flatMap { $0.isEmpty ? nil : $0 }
+        let ringing = (value("firing") as? NSNumber)?.boolValue ?? false
+        // 1 while it counts down; anything else is taken as paused.
+        let running = number(value("state")).map { Int($0) == 1 } ?? true
+
+        var general = ExternalActivity.General(title: label ?? "Timer", subtitle: nil, value: nil, progress: nil)
+        general.isTask = false
+        if ringing {
+            general.title = label.map { "\($0) is done" } ?? "Timer done"
+            general.finished = true
+        } else if running, fire > Date() {
+            general.countdown = fire
+            general.value = countdownClock(fire.timeIntervalSinceNow)
+            general.subtitle = duration > 0 ? "\(durationWords(duration)) timer" : nil
+        } else {
+            general.value = countdownClock(remaining)
+            general.subtitle = "Paused"
+            if duration > 0 { general.progress = max(0, min(1, 1 - remaining / duration)) }
+        }
+        return ExternalActivity(
+            id: row.id, bundleID: "com.apple.clock", appName: "Clock", fromiPhone: false,
+            // The ring measures from when the timer really started.
+            started: duration > 0 ? fire.addingTimeInterval(-duration) : (date(row.created) ?? Date()),
+            relevance: relevance, staleDate: nil, endDate: row.dismissal.flatMap(date),
+            display: .general(general))
+    }
+
+    /// "15 min", "1 h 30 min", "45 sec".
+    private static func durationWords(_ seconds: Double) -> String {
+        let total = Int(seconds.rounded())
+        if total < 60 { return "\(total) sec" }
+        let h = total / 3600, m = (total % 3600) / 60
+        if h == 0 { return "\(m) min" }
+        return m == 0 ? "\(h) h" : "\(h) h \(m) min"
     }
 
     /// The app's own data: JSON, usually packed in base64.
@@ -428,6 +495,83 @@ final class LiveActivityMonitor {
                                       homeRed: reds.first ?? 0, awayRed: reds.count > 1 ? reds[1] : 0)
     }
 
+    /// Fills a line's blanks ("%{countdown}", "%{name}") from the values of
+    /// the same name (or under a key of that name): a time becomes a
+    /// countdown, words go in as they are. Nil if a blank can't be filled.
+    private static func template(_ line: String, live: [(key: String, parent: String, value: Any)],
+                                 fixed: [(key: String, parent: String, value: Any)]) -> Template? {
+        guard let regex = try? NSRegularExpression(pattern: "%\\{([A-Za-z0-9_.-]+)\\}") else { return nil }
+        let names = regex.matches(in: line, range: NSRange(line.startIndex..., in: line)).compactMap { match in
+            Range(match.range(at: 1), in: line).map { String(line[$0]) }
+        }
+        var text = line
+        var times: [String: Date] = [:]
+        let all = live + fixed
+        for name in Set(names) {
+            let candidates = all.filter { $0.key.caseInsensitiveCompare(name) == .orderedSame }
+                + all.filter { matches($0.key, NSRegularExpression.escapedPattern(for: name)) || matches($0.parent, NSRegularExpression.escapedPattern(for: name)) }
+            // A time: a date within the day, or seconds left.
+            if let n = candidates.lazy.compactMap({ number($0.value) }).first {
+                if let d = date(n), d > Date(), d.timeIntervalSinceNow < 86_400 {
+                    times[name] = d
+                    continue
+                }
+                if n > 0, n < 86_400 {
+                    times[name] = Date().addingTimeInterval(n)
+                    continue
+                }
+            }
+            if let words = candidates.lazy.compactMap({ $0.value as? String }).first(where: { !$0.contains("%{") && isReadable($0) }) {
+                text = text.replacingOccurrences(of: "%{\(name)}", with: words)
+                continue
+            }
+            return nil
+        }
+        return Template(text: text, times: times)
+    }
+
+    /// A list of steps, one marked as where things are now: that step's name,
+    /// and how far along the list it is (halfway through the current step).
+    private static func steps(in value: Any?) -> (current: String?, progress: Double?) {
+        if let object = value as? [String: Any] {
+            for key in object.keys.sorted() {
+                let found = steps(in: object[key])
+                if found.current != nil || found.progress != nil { return found }
+            }
+            return (nil, nil)
+        }
+        guard let list = value as? [[String: Any]], list.count >= 2 else {
+            if let array = value as? [Any] {
+                for item in array {
+                    let found = steps(in: item)
+                    if found.current != nil || found.progress != nil { return found }
+                }
+            }
+            return (nil, nil)
+        }
+        func flag(_ step: [String: Any]) -> Bool {
+            step.contains { key, value in
+                guard matches(key, "^(is_?)?(current|active|selected|in_?progress)$"),
+                      let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return false }
+                return n.boolValue
+            }
+        }
+        guard let index = list.firstIndex(where: flag) else { return (nil, nil) }
+        let name = list[index].first { matches($0.key, "^(title|name|label|text)$") }?.value as? String
+        func end(_ step: [String: Any]) -> Double? {
+            step.first { matches($0.key, "(percent|progress)") }.flatMap { number($0.value) }
+        }
+        let progress: Double
+        if let current = end(list[index]) {
+            let previous = index > 0 ? end(list[index - 1]) ?? 0 : 0
+            let mid = (previous + current) / 2
+            progress = min(0.98, max(0, mid > 1 ? mid / 100 : mid))
+        } else {
+            progress = min(0.98, (Double(index) + 0.5) / Double(list.count))
+        }
+        return (name, progress)
+    }
+
     /// Any other app: its main line, a second line, and the value that changes.
     private static func general(state: Any?, attributes: Any?, appName: String, stale: Date?) -> ExternalActivity.General {
         let live = leaves(state), fixed = leaves(attributes)
@@ -437,12 +581,28 @@ final class LiveActivityMonitor {
         let settingKeys = "(asset|style|type|lang|language|locale|^id$|_id$|identifier|icon|image|animation|color|colour|tint|theme|sound|url)"
         // Lines kept for when the activity has gone out of date.
         let staleKeys = "(^|_)stale(_|$)|^stale"
+        // Lines with blanks ("%{countdown} left to add more items"): filled
+        // from the value of the same name, or left out if Brim can't fill them.
+        var templates: [String: Template] = [:]
+        func filled(_ string: String) -> String? {
+            guard string.contains("%{") else { return string }
+            guard let template = Self.template(string, live: live, fixed: fixed), let line = template.render(at: Date()) else {
+                return nil
+            }
+            if !template.times.isEmpty { templates[clean(line)] = template }
+            return line
+        }
+        // A list of steps ("Ordered", "Preparing", "Nearby"): their names
+        // aren't the activity's lines; the step you're at is used below.
+        let stepParents = "(step|stage|phase|milestone)"
         func readable(_ leaves: [(key: String, parent: String, value: Any)]) -> [(key: String, parent: String, value: Any)] {
             leaves.compactMap { leaf in
-                guard let string = leaf.value as? String, isReadable(string), !matches(leaf.key, settingKeys) else { return nil }
+                guard let raw = leaf.value as? String, !matches(leaf.key, settingKeys),
+                      !matches(leaf.parent, stepParents), let string = filled(raw), isReadable(string) else { return nil }
                 return (key: leaf.key, parent: leaf.parent, value: clean(string) as Any)
             }
         }
+        let journey = steps(in: state)
         let liveAll = readable(live), fixedAll = readable(fixed)
         let liveTexts = liveAll.filter { !matches($0.key, staleKeys) }
         let fixedTexts = fixedAll.filter { !matches($0.key, staleKeys) }
@@ -460,14 +620,22 @@ final class LiveActivityMonitor {
         // compact view ("5min"). Those come first; otherwise the first lines.
         // Apps that only send fixed data (Duolingo's streak reminder) put
         // the line under their countdown in a "timer" text.
-        let title = text(liveTexts, "title", not: "subtitle")
-            ?? text(liveTexts, "(headline|heading|message|status|stage|state)")
+        // A key named exactly "title" or "message" beats one that only
+        // contains it ("eta_message").
+        let title = text(liveTexts, "^title$")
+            ?? text(liveTexts, "^(headline|heading|message|status)$")
+            ?? text(liveTexts, "title", not: "subtitle")
+            ?? text(liveTexts, "(headline|heading|message|status|stage|state)", not: "(compact|short|minimal)")
+            ?? journey.current
             ?? liveTexts.first?.value as? String
             ?? text(fixedTexts, "title", not: "subtitle")
             ?? text(fixedTexts, "(timer|countdown|headline|heading|message|status)")
             ?? text(fixedTexts, "name") ?? fixedTexts.first?.value as? String
         let subtitle = (text(liveTexts, "(subtitle|detail|body|description)")
             ?? text(fixedTexts, "(subtitle|detail|body|description|expanded)")
+            ?? liveTexts.first { leaf in
+                !matches(leaf.key, "(compact|short|minimal)") && (leaf.value as? String) != title
+            }?.value as? String
             ?? (liveTexts + fixedTexts).compactMap { $0.value as? String }.first { $0 != title })
             .flatMap { $0 == title ? nil : $0 }
         var value = text(liveTexts, "(compact|short|minimal)")
@@ -477,7 +645,9 @@ final class LiveActivityMonitor {
         // number that says it's a percentage.
         var progress: Double?
         func fraction(_ n: Double) -> Double { min(1, max(0, n > 1 ? n / 100 : n)) }
-        if let bar = live.first(where: { matches($0.parent, "progress") && matches($0.key, "(fill|progress|percent|fraction|value)") }),
+        if let stepped = journey.progress {
+            progress = stepped
+        } else if let bar = live.first(where: { matches($0.parent, "progress") && matches($0.key, "(fill|progress|percent|fraction|value)") }),
            let n = number(bar.value) {
             progress = fraction(n)
         } else {
@@ -498,7 +668,9 @@ final class LiveActivityMonitor {
                     break
                 }
                 if matches(leaf.key, "(minutes|mins|remaining)") {
-                    value = "\(Int(n)) min"
+                    // "remainingTime", "remainingSeconds": seconds, not minutes.
+                    let seconds = matches(leaf.key, "(sec|time)") && !matches(leaf.key, "min")
+                    value = "\(seconds ? Int((n / 60).rounded(.up)) : Int(n)) min"
                     break
                 }
             }
@@ -539,6 +711,8 @@ final class LiveActivityMonitor {
         general.countdown = countdown
         general.staleTitle = text(staleTexts, "title", not: "subtitle")
         general.staleSubtitle = text(staleTexts, "(subtitle|detail|body|description)")
+        general.titleTemplate = templates[general.title]
+        general.subtitleTemplate = general.subtitle.flatMap { templates[$0] }
         general.finished = flagged || said
         // A percentage the app didn't write itself is only shown for tasks
         // (scans, exports); a delivery has its own words.
@@ -624,6 +798,10 @@ struct ExternalActivity: Identifiable, Equatable {
         /// (Duolingo after midnight: "Duo misses you!").
         var staleTitle: String?
         var staleSubtitle: String?
+        /// Lines with a blank the app leaves for a countdown ("%{countdown}
+        /// left to add more items"), filled in again as the minutes pass.
+        var titleTemplate: Template?
+        var subtitleTemplate: Template?
         /// The app said it's finished (or progress reached 100%).
         var finished = false
         /// A task measured in percent (a scan, an export), rather than a
@@ -631,6 +809,21 @@ struct ExternalActivity: Identifiable, Equatable {
         var isTask = true
 
         var isComplete: Bool { finished || (progress ?? 0) >= 0.999 }
+
+        /// Fills the countdown blanks in again for this moment; a line whose
+        /// time has run out goes.
+        mutating func refill(at now: Date = Date()) -> Bool {
+            var changed = false
+            if let t = titleTemplate {
+                let line = t.render(at: now) ?? title
+                if line != title { title = line; changed = true }
+            }
+            if let t = subtitleTemplate {
+                let line = t.render(at: now)
+                if line != subtitle { subtitle = line; changed = true }
+            }
+            return changed
+        }
         /// A task with a percentage: a scan, a cleanup, a download, an export.
         var showsProgressRing: Bool { progress != nil || finished }
     }
@@ -835,6 +1028,27 @@ enum AppAccent {
 }
 
 /// "1:48:14", or "48:14" under an hour, for a countdown.
+/// A line with blanks ("%{countdown} left") and the times that go in them.
+struct Template: Equatable {
+    let text: String
+    let times: [String: Date]
+
+    /// The line for this moment: each time as "12 min" (or "under a
+    /// minute"); nil once a time has run out.
+    func render(at now: Date) -> String? {
+        var line = text
+        for (name, date) in times {
+            let seconds = date.timeIntervalSince(now)
+            guard seconds > 0 else { return nil }
+            let words = seconds < 60 ? "under a minute"
+                : seconds < 3600 ? "\(Int((seconds / 60).rounded(.up))) min"
+                : "\(Int(seconds / 3600)) h \(Int(seconds.truncatingRemainder(dividingBy: 3600) / 60)) min"
+            line = line.replacingOccurrences(of: "%{\(name)}", with: words)
+        }
+        return line
+    }
+}
+
 func countdownClock(_ seconds: TimeInterval) -> String {
     let total = max(0, Int(seconds.rounded(.down)))
     let h = total / 3600, m = (total % 3600) / 60, sec = total % 60

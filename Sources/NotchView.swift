@@ -2268,6 +2268,27 @@ struct ExpandedView: View {
                 Text("Now Playing")
                     .lineLimit(1)
             }
+            // Something else is loaded too (a song in Music while a video
+            // plays in Safari): switch which one Brim shows and controls.
+            if let other = media.alternative, !vm.demo.isRunning {
+                Button {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { media.switchToAlternative() }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.left.arrow.right")
+                        Text(other.name).lineLimit(1)
+                    }
+                    .font(.system(size: fs(10), weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.primary.opacity(0.1)))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(PressStyle())
+                .help("Show and control \(other.name) instead")
+                .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            }
     }
 
     @ViewBuilder
@@ -2432,6 +2453,11 @@ struct ExpandedView: View {
         return contentArea - PanelLayout.artworkSize - fs(12) >= fs(92)
     }
 
+    private var panelEvents: [CalendarMonitor.Event] {
+        let list = [vm.ongoingEvent, vm.upcomingEvent].compactMap { $0 }
+        return list.first?.id == list.last?.id ? Array(list.prefix(1)) : list
+    }
+
     private var activityColumn: some View {
         VStack(spacing: 6) {
             // Files dropped on the island (under the player instead, when
@@ -2446,11 +2472,16 @@ struct ExpandedView: View {
                     .transition(.asymmetric(insertion: .move(edge: .top).combined(with: .opacity),
                                             removal: .opacity.combined(with: .scale(scale: 0.9))))
             }
-            if let event = vm.upcomingEvent {
+            // The meeting going on now (until it ends), then the next one.
+            ForEach(panelEvents, id: \.id) { event in
                 EventCard(event: event, minutes: vm.calendar.minutesUntil(event),
-                          onTurnOffFocus: vm.meetingFocus.isOnForMeeting && !vm.demo.isRunning
+                          onTurnOffFocus: vm.meetingFocus.isOn(for: event) && !vm.demo.isRunning
                               ? { withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { vm.meetingFocus.turnOff() } }
-                              : nil)
+                              : nil,
+                          onHide: vm.demo.isRunning ? nil : {
+                              withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) { vm.calendar.hide(event) }
+                          })
+                    .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .top)))
             }
             if let call = vm.currentCall {
                 CallRow(call: call, isMuted: vm.callIsMuted, canMute: vm.callCanMute,
@@ -2555,10 +2586,12 @@ struct EventCard: View {
     let minutes: Double
     /// Brim turned Do Not Disturb on for this meeting: a Turn Off button.
     var onTurnOffFocus: (() -> Void)? = nil
+    /// The ×: hides it in Brim (it stays in Calendar).
+    var onHide: (() -> Void)? = nil
 
     private var when: String {
         let time = event.start.formatted(date: .omitted, time: .shortened)
-        if minutes <= 0.5 { return "\(time) · Now" }
+        if minutes <= 0.5 { return "Now · until \(event.end.formatted(date: .omitted, time: .shortened))" }
         if minutes < 60 { return "\(time) · in \(Int(minutes.rounded(.up))) min" }
         return time
     }
@@ -2606,6 +2639,11 @@ struct EventCard: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(PressStyle())
+            }
+            if let onHide {
+                SmallIconButton(symbol: "xmark", action: onHide)
+                    .accessibilityLabel("Hide this event")
+                    .help("Hide in Brim (it stays in Calendar)")
             }
         }
         .padding(.horizontal, 8)
@@ -3652,6 +3690,16 @@ struct ExternalActivityView: View {
     let layout: CompactLayout
     let showsTitle: Bool
 
+    /// A delivery window ("15:35–15:55") is too long for the pill: its
+    /// latest time is what matters there. The panel shows the whole window.
+    static func pillValue(_ value: String) -> String {
+        let range = "^\\s*\\d{1,2}[:.]\\d{2}\\s*[–—-]\\s*(\\d{1,2}[:.]\\d{2})\\s*$"
+        guard let regex = try? NSRegularExpression(pattern: range),
+              let match = regex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
+              let end = Range(match.range(at: 1), in: value) else { return value }
+        return String(value[end])
+    }
+
     var body: some View {
         CompactActivityRow(title: activity.title, notchWidth: notchWidth, height: height,
                            layout: layout, showsTitle: showsTitle, shorter: activity.shorterTitles,
@@ -3678,8 +3726,10 @@ struct ExternalActivityView: View {
                     // A delivery, a ride: the app's own short words ("5min")
                     // in its colour, with the order's progress as a ring.
                     if let value = general.value {
-                        ActivityValueText(text: value, countdown: general.countdown)
+                        ActivityValueText(text: Self.pillValue(value), countdown: general.countdown)
                             .foregroundStyle(activity.isStale ? AnyShapeStyle(.secondary) : AnyShapeStyle(activity.accent))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                             .contentTransition(.numericText())
                     }
                     if general.progress != nil || general.isComplete {

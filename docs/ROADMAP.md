@@ -2,6 +2,22 @@
 
 What's planned for Brim. Ideas and requests are welcome: [open a feature request](https://github.com/martinsrepos/Brim/issues/new?template=feature_request.yml).
 
+## Done in 1.5.0 (testing, not released yet)
+
+- **Install updates automatically** (Settings › About, off by default): Brim installs a new version by itself at a quiet moment (not during a call, a silenced meeting, the teleprompter, or with the panel open) and tells you afterwards with a banner.
+- **Report a Bug** in Settings › About and the menu bar menu: opens the bug form on GitHub with your Mac, macOS, Brim version and style filled in, and makes the diagnostics report and shows it in Finder, ready to drag in. Nothing is sent until you press Submit.
+- **Choose which player Brim controls.** When a video plays in Safari and a song is loaded in Music or Spotify, a small switch button by the player's name ("⇄ Music") moves the island, the panel and the controls to it, and back.
+- **Ready for macOS 27.3.** Apple's own Live Activities for things Brim already shows (the song, FaceTime, AirDrop) are left out, so nothing shows twice. Settings › Permissions lists the folders Full Disk Access needs to cover, and whether each can be read, for when Full Disk Access is limited to chosen folders.
+
+- A meeting stays in the panel for as long as it's going on, showing "Now · until 22:30", instead of leaving five minutes after it starts. If the next meeting is coming up, both show. Every meeting card has an × to hide it in Brim (it stays in Calendar). The pill still lets go of a meeting five minutes in.
+- Do Not Disturb for meetings survives Brim restarting (after an update, say): Brim remembers it turned it on and still turns it off when the call hangs up or the meeting ends. Before, a restart mid-meeting made Brim forget, so Do Not Disturb stayed on.
+- Do Not Disturb for meetings follows the call even with calls hidden from the island (Settings › Live Activities › Calls off).
+- A repeating meeting is asked about every time it comes round, not only the first time Brim sees it. A meeting you already answered isn't asked about again after a restart.
+- macOS's "you're talking while muted" notice during a call shows as "Your Mic Is Muted" with a crossed-out mic, instead of "Mutecontrolusernotifications". It shows as a banner even with Do Not Disturb on (it's about your own call), and isn't kept in the list.
+- The Notification Log notes each time Do Not Disturb for meetings turns on or off, and why.
+- Live Activities with a blank in their text show it filled in: Deliveroo's "%{countdown} left to add more..." reads "12 min left to add more..." and counts down, and the line goes once the time is up. Apps that send a list of steps ("Ordered", "Preparing", "Nearby") show their real message as the title instead of the first step's name, and the bar fills to the step you're at instead of sitting at 10%. A delivery window ("15:35–15:55") shows its latest time in the pill, so it isn't cut off.
+- **Clock timers on macOS 27.3.** A timer started in the Mac's Clock app shows in Brim as "Timer" with Clock's icon, the length ("15 min timer") and a countdown that ticks every second, with a ring that empties in the circle, instead of "mobiletimerd" and "899 min". A paused timer shows the time left and "Paused"; when it rings, "Timer done". Any Live Activity that gives its time left in seconds shows the right number of minutes.
+
 ## Done in 1.4.11
 
 - While Brim has Do Not Disturb on for a meeting, the meeting's card in the panel has a Turn Off button.
@@ -53,7 +69,7 @@ What's planned for Brim. Ideas and requests are welcome: [open a feature request
 
 ## Next major update
 
-- **Report a Bug button.** In Settings › About and the menu bar menu. It opens the bug report form on GitHub with your Mac, macOS, Brim version and style already filled in, makes the diagnostics report and shows it in Finder, ready to drag into the form. Nothing is sent until you press Submit on GitHub.
+- Nothing planned here right now: ideas welcome.
 
 ## Done in 1.2
 
@@ -87,6 +103,7 @@ What's planned for Brim. Ideas and requests are welcome: [open a feature request
 
 ## Next
 
+- **Siri and Shortcuts.** Brim's actions in Siri, Spotlight and Shortcuts: start a timer, the stopwatch or a focus session, Keep Awake, join the meeting, mute the call, start the teleprompter. Built and working, but macOS only runs an app's actions when it's signed with a certificate from Apple (one with a Team ID), so it waits for Brim to move to an Apple Developer ID. That move also needs one release that accepts both certificates, so updates keep working.
 - **3D clips for Beats**, rendered like the AirPods ones.
 
 ## Watching

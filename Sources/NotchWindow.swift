@@ -853,7 +853,17 @@ final class NotchWindowController: NSObject {
         }
         if expanded {
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
-            vm.media.syncNow()
+            // Asking Music and Spotify (AppleScript) holds the main thread for
+            // a moment: only once the panel has finished opening, so the
+            // animation never stutters.
+            // The open spring (0.46 s, with a little bounce) has fully
+            // settled by one second.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.vm.isExpanded else { return }
+                    self.vm.media.syncNow()
+                }
+            }
         }
     }
 }

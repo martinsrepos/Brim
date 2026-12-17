@@ -89,7 +89,8 @@ https://github.com/user-attachments/assets/b6e57fea-115d-4773-99e3-25a7d732c283
 - Lock screen
 - Stays out of the way in full-screen apps and games
 - Adjustable sizes, notch wings and sounds
-- One-click updates from Settings
+- One-click updates from Settings, or fully automatic ones
+- Report a Bug from Settings, with your details filled in
 
 Every feature is explained in the [full guide](docs/GUIDE.md).
 
@@ -103,7 +104,7 @@ Every feature is explained in the [full guide](docs/GUIDE.md).
 
 Requires macOS 14 or later. Liquid Glass needs macOS 26.
 
-**Updating:** Brim checks for new versions by itself. When one is out, Settings › About shows **Update**: one click and Brim installs it and opens again, keeping your settings and permissions. (Coming from 1.0 or 1.0.1? Install 1.1 from the DMG once; from then on it updates itself.)
+**Updating:** Brim checks for new versions by itself. When one is out, Settings › About shows **Update**: one click and Brim installs it and opens again, keeping your settings and permissions. Or turn on **Install updates automatically** and it does this by itself at a quiet moment. (Coming from 1.0 or 1.0.1? Install 1.1 from the DMG once; from then on it updates itself.)
 
 ## Privacy
 

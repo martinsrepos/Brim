@@ -338,3 +338,39 @@ enum DiagnosticsReport {
         return String(format: "%dh %02dm", s / 3600, (s % 3600) / 60)
     }
 }
+
+// MARK: - Report a Bug
+
+@MainActor
+extension DiagnosticsReport {
+    /// Report a Bug (Settings › About, and the menu bar menu): opens GitHub's
+    /// bug form with the Mac, macOS, Brim version and style filled in, then
+    /// makes the diagnostics report and shows it in Finder, ready to drag into
+    /// the form. Nothing is sent: you read it all and press Submit yourself.
+    static func reportBug(vm: NotchViewModel, completion: @escaping @MainActor (URL?) -> Void = { _ in }) {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let macOS = "macOS \(os.majorVersion).\(os.minorVersion)" + (os.patchVersion > 0 ? ".\(os.patchVersion)" : "")
+        let style: String
+        if vm.shapeStyle == .island {
+            style = "Floating island"
+        } else if vm.hardwareNotchHeight > 0 {
+            style = "Notch (MacBook)"
+        } else if vm.shapeStyle == .notch {
+            style = "Notch drawn on an external display"
+        } else {
+            style = "Floating island"
+        }
+        var components = URLComponents(string: "https://github.com/\(Updater.repository)/issues/new")!
+        components.queryItems = [
+            URLQueryItem(name: "template", value: "bug_report.yml"),
+            URLQueryItem(name: "mac", value: "\(sysctl("hw.model") ?? "Mac"), \(macOS)"),
+            URLQueryItem(name: "version", value: "\(version) (\(build))"),
+            URLQueryItem(name: "style", value: style),
+        ]
+        if let url = components.url { NSWorkspace.shared.open(url) }
+        // The report takes five seconds (it measures Brim while idle).
+        create(vm: vm, completion: completion)
+    }
+}

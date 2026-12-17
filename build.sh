@@ -35,10 +35,34 @@ if [[ "$MODE" == "dmg" ]]; then ARCHS="arm64 x86_64"; else ARCHS="$(uname -m)"; 
 rm -rf "$APP" build/obj
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
+# Siri and Shortcuts actions (App Intents), only with BRIM_SIRI=1: macOS
+# runs an app's actions only when it's signed with a certificate from Apple
+# (one with a Team ID). They also need a small file that only Xcode's tools
+# make; without Xcode, Brim builds the same, just without them.
+INTENTS_TOOL=""
+INTENT_FLAGS=()
+if [[ "${BRIM_SIRI:-0}" == "1" ]]; then
+  INTENTS_TOOL="$(xcrun --find appintentsmetadataprocessor 2>/dev/null || true)"
+  EXTRA_FLAGS+=(-D SIRI)
+fi
+if [[ -n "$INTENTS_TOOL" ]]; then
+  mkdir -p build/obj
+  printf '%s' '["AppIntent","EntityQuery","AppEntity","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider","_IntentValueRepresentable","_AssistantIntentsProvider","_GenerativeFunctionExtractable","IntentValueQuery"]' > build/obj/const-protocols.json
+fi
+
 for ARCH in $ARCHS; do
 echo "Compiling $APP_NAME for $ARCH..."
 mkdir -p "build/obj/$ARCH"
-swiftc Sources/*.swift ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
+INTENT_FLAGS=()
+if [[ -n "$INTENTS_TOOL" ]]; then
+  # The linker's list of what Brim links against: the Siri tool reads it to
+  # see that Brim uses App Intents.
+  INTENT_FLAGS=(-wmo -emit-const-values-path "build/obj/$ARCH/$EXEC_NAME.swiftconstvalues"
+                -Xfrontend -const-gather-protocols-file -Xfrontend build/obj/const-protocols.json
+                -Xlinker -dependency_info -Xlinker "build/obj/$ARCH/${EXEC_NAME}_dependency_info.dat")
+fi
+compile() {
+swiftc Sources/*.swift ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} "$@" \
   -module-name "$EXEC_NAME" \
   -o "build/obj/$ARCH/$EXEC_NAME" \
   -sdk "$SDK" \
@@ -59,12 +83,62 @@ swiftc Sources/*.swift ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
   -framework AVFoundation \
   -framework PDFKit \
   -framework Speech \
+  ${INTENTS_TOOL:+-framework AppIntents} \
   -lsqlite3
+}
+if [[ ${#INTENT_FLAGS[@]} -gt 0 ]]; then
+  if ! compile "${INTENT_FLAGS[@]}"; then
+    echo "Note: compiling with the Siri extras didn't work; building without them."
+    INTENTS_TOOL=""
+    compile
+  fi
+else
+  compile
+fi
 done
 # One binary holding every architecture built.
 lipo -create build/obj/*/"$EXEC_NAME" -output "$APP/Contents/MacOS/$EXEC_NAME"
 
 cp Info.plist "$APP/Contents/Info.plist"
+
+# The file Siri reads to find Brim's actions (Contents/Resources/Metadata.appintents).
+if [[ -n "$INTENTS_TOOL" ]]; then
+  FIRST_ARCH="${ARCHS%% *}"
+  OBJ="build/obj/$FIRST_ARCH"
+  ls "$PWD"/Sources/*.swift > "$PWD/$OBJ/sources.txt"
+  echo "$PWD/$OBJ/$EXEC_NAME.swiftconstvalues" > "$PWD/$OBJ/constvalues.txt"
+  : > "$PWD/$OBJ/empty.txt"
+  XCODE_BUILD="$(xcodebuild -version 2>/dev/null | awk '/Build version/ {print $3}')"
+  BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Info.plist)"
+  [[ "$MODE" == "demo" ]] && BUNDLE_ID="app.brim.mac.demo"
+  if "$INTENTS_TOOL" \
+       --toolchain-dir "$(dirname "$(dirname "$(dirname "$INTENTS_TOOL")")")" \
+       --module-name "$EXEC_NAME" \
+       --sdk-root "$SDK" \
+       --xcode-version "${XCODE_BUILD:-0}" \
+       --platform-family macOS \
+       --deployment-target 14.0 \
+       --bundle-identifier "$BUNDLE_ID" \
+       --output "$PWD/$APP/Contents/Resources" \
+       --target-triple "$FIRST_ARCH-apple-macos14.0" \
+       --binary-file "$PWD/$OBJ/$EXEC_NAME" \
+       --dependency-file "$PWD/$OBJ/${EXEC_NAME}_dependency_info.dat" \
+       --stringsdata-file "$PWD/$OBJ/ExtractedAppShortcutsMetadata.stringsdata" \
+       --source-file-list "$PWD/$OBJ/sources.txt" \
+       --metadata-file-list "$PWD/$OBJ/empty.txt" \
+       --static-metadata-file-list "$PWD/$OBJ/empty.txt" \
+       --swift-const-vals-list "$PWD/$OBJ/constvalues.txt" \
+       --compile-time-extraction \
+       --deployment-aware-processing \
+       --validate-assistant-intents \
+       --no-app-shortcuts-localization > build/intents.log 2>&1 \
+     && [[ -d "$APP/Contents/Resources/Metadata.appintents" ]]; then
+    echo "Siri and Shortcuts actions: included"
+  else
+    echo "Note: Siri and Shortcuts actions aren't included this time (details in build/intents.log)."
+    rm -rf "$APP/Contents/Resources/Metadata.appintents"
+  fi
+fi
 if [[ "$MODE" == "demo" ]]; then
   # Its own app to macOS: its own settings, so recording never touches Brim's.
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier app.brim.mac.demo" \

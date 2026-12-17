@@ -69,7 +69,7 @@ enum AlertAction: Equatable {
     /// Another app's Live Activity: open the app (or iPhone Mirroring).
     case openLiveActivity(String)
     /// "Turn on Do Not Disturb?" said yes, for a meeting that ends then.
-    case meetingFocusOn(until: Date)
+    case meetingFocusOn(eventID: String, until: Date)
 }
 
 /// A question in the island with two answers, like "Turn on Do Not

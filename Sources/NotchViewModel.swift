@@ -729,6 +729,12 @@ final class NotchViewModel {
         return showCalendar ? calendar.next : nil
     }
 
+    /// The meeting going on now, for the panel (until it ends or you hide it).
+    var ongoingEvent: CalendarMonitor.Event? {
+        if demo.isRunning { return nil }
+        return showCalendar ? calendar.ongoing : nil
+    }
+
     /// Priority: hover panel, the brief unlock animation, a notification, then
     /// the resting state.
     var mode: NotchMode {

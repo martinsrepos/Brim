@@ -90,6 +90,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             reminders: reminders, calls: calls, weather: weather, keepAwake: keepAwake,
                             logitech: logitech, volume: volume, microphone: microphone,
                             brightness: brightness)
+        #if SIRI
+        BrimActions.vm = vm   // Siri and Shortcuts actions reach Brim here
+        // Tells Siri and Spotlight about Brim's phrases ("Start a timer in Brim").
+        BrimShortcuts.updateAppShortcutParameters()
+        #endif
         notch = NotchWindowController(vm: vm, media: media, alerts: alerts)
         settings = SettingsWindowController(vm: vm)
         QuietState.shared.start()
@@ -119,6 +124,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Shortcuts' "Brim Focus On ✓" each time Brim runs it: not news.
             if MeetingFocus.isOwnShortcutNotice(alert) {
                 NotificationLog.write("         (not shown: Brim's own Do Not Disturb shortcut ran)")
+                return
+            }
+            // "Your mic is muted" mid-call: a banner while it matters, even
+            // with Do Not Disturb on, but not kept in the list.
+            if alert.bundleID?.lowercased() == SystemNotice.muteAlertID {
+                if isNew, !self.repeats.isRepeat(alert) {
+                    self.alerts.post(alert, remember: false)
+                } else {
+                    NotificationLog.write("         (not shown: muted-mic notice, shown a moment ago or old)")
+                }
                 return
             }
             // Spotify's and Music's "now playing" notifications repeat what the
@@ -167,8 +182,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                          body: "Click to update. It takes a few seconds.",
                                          duration: 8, action: .openUpdate))
         }
+        Updater.shared.onInstalled = { [weak self] version in
+            self?.alerts.post(NotchAlert(symbol: "checkmark.circle.fill", tint: .blue,
+                                         title: "Brim Updated to \(version)",
+                                         body: "It installed by itself. Your settings and permissions are as they were.",
+                                         duration: 6, action: .openUpdate))
+        }
+        // A good moment to restart for an update: nothing you're in the
+        // middle of.
+        Updater.shared.isBusyForYou = { [weak self] in
+            guard let self else { return true }
+            return self.vm.calls.current != nil || self.vm.prompter.isActive || self.vm.isExpanded
+                || self.vm.meetingFocus.isOnForMeeting || self.vm.demo.isRunning
+        }
         #if !DEMO
         // Brim Demo never updates itself (it isn't a release).
+        Updater.shared.announceInstalled()
         Updater.shared.start()
         #endif
 
@@ -191,7 +220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .startFocus: self?.timer.startFocus()
             case .openUpdate: self?.settings.show(pane: .about)
             case .openLiveActivity(let id): self?.vm.liveActivities.open(id)
-            case .meetingFocusOn(let end): self?.vm.meetingFocus.turnOn(until: end)
+            case .meetingFocusOn(let id, let end): self?.vm.meetingFocus.turnOn(for: id, until: end)
             }
         }
         // A meeting is starting and nothing's silenced: ask, in the island.
@@ -200,15 +229,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                     title: "Turn on Do Not Disturb?",
                                     body: "\(event.title) is starting. It turns off when the meeting's over.",
                                     duration: 20)
-            prompt.prompt = AlertPrompt(yes: "Turn On", no: "Not Now", onYes: .meetingFocusOn(until: event.end))
+            prompt.prompt = AlertPrompt(yes: "Turn On", no: "Not Now", onYes: .meetingFocusOn(eventID: event.id, until: event.end))
             self?.alerts.post(prompt, remember: false)
         }
         if vm.meetingFocus.isEnabled { vm.meetingFocus.refresh() }
         meetingWatch = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, !self.vm.demo.isRunning else { return }
+                // Brim needs to see the meeting's call to know when it ends,
+                // even with calls hidden from the island.
+                if !self.vm.showCalls {
+                    if self.vm.meetingFocus.isOnForMeeting { self.vm.calls.start() } else { self.vm.calls.stop() }
+                }
                 self.vm.meetingFocus.check(next: self.vm.calendar.next, focusOn: self.focus.isActive,
-                                           callActive: self.vm.currentCall != nil)
+                                           callActive: self.vm.calls.current != nil)
             }
         }
         timer.onFinish = { [weak self] kind in
@@ -568,6 +602,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(menuItem("Clear Notifications", #selector(clearNotifications)))
         menu.addItem(menuItem("Notification Log…", #selector(openNotificationLog)))
+        menu.addItem(menuItem("Report a Bug…", #selector(reportBug)))
         menu.addItem(.separator())
 
         // Appearance
@@ -638,6 +673,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openNotificationLog() {
         NotificationLog.open()
+    }
+
+    @objc private func reportBug() {
+        DiagnosticsReport.reportBug(vm: vm)
     }
 
     @objc private func toggleLockScreen(_ sender: NSMenuItem) {

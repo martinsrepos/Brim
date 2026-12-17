@@ -232,7 +232,12 @@ final class CalendarMonitor {
         var joinURL: URL?
     }
 
+    /// The next event: starting within the hour, or started less than five
+    /// minutes ago. The pill counts down to it and the meeting prompt uses it.
     private(set) var next: Event?
+    /// The event going on right now, shown in the panel until it ends or you
+    /// hide it (the pill lets go of it five minutes in).
+    private(set) var ongoing: Event?
     /// When `next` was last checked; the island reads time from here so it
     /// refreshes its "in 12 min" as the minutes pass.
     private(set) var lastCheck = Date()
@@ -242,6 +247,10 @@ final class CalendarMonitor {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var observer: NSObjectProtocol?
     @ObservationIgnored private var announced: Set<String> = []
+    /// Events you hid with the card's ×, and when each ends (kept until then,
+    /// across restarts).
+    @ObservationIgnored private var hidden: [String: Date] =
+        (UserDefaults.standard.dictionary(forKey: "calendarHidden") as? [String: Date]) ?? [:]
 
     /// Called 5 minutes before an event (`startingNow` false) and as it starts (true).
     @ObservationIgnored var onReminder: (@MainActor (Event, _ startingNow: Bool) -> Void)?
@@ -273,6 +282,7 @@ final class CalendarMonitor {
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
         next = nil
+        ongoing = nil
     }
 
     /// Minutes until the event starts (negative once it has started).
@@ -280,32 +290,43 @@ final class CalendarMonitor {
         event.start.timeIntervalSince(lastCheck) / 60
     }
 
+    /// The card's ×: the event leaves the panel and the pill (it stays in
+    /// Calendar).
+    func hide(_ event: Event) {
+        hidden[event.id] = event.end
+        UserDefaults.standard.set(hidden, forKey: "calendarHidden")
+        refresh()
+    }
+
     private func refresh() {
         let now = Date()
         lastCheck = now
-        let predicate = store.predicateForEvents(withStart: now.addingTimeInterval(-10 * 60),
+        if hidden.values.contains(where: { $0 <= now }) {
+            hidden = hidden.filter { $0.value > now }
+            UserDefaults.standard.set(hidden, forKey: "calendarHidden")
+        }
+        // Back far enough to find a long meeting that's still going.
+        let predicate = store.predicateForEvents(withStart: now.addingTimeInterval(-12 * 60 * 60),
                                                  end: now.addingTimeInterval(60 * 60), calendars: nil)
-        let upcoming = store.events(matching: predicate)
+        let events = store.events(matching: predicate)
             .filter { event in
-                guard !event.isAllDay, event.status != .canceled, event.endDate > now,
-                      event.startDate > now.addingTimeInterval(-5 * 60) else { return false }
+                guard !event.isAllDay, event.status != .canceled, event.endDate > now else { return false }
                 // Skip meetings you declined.
                 let me = event.attendees?.first(where: { $0.isCurrentUser })
                 return me?.participantStatus != .declined
             }
-            .sorted { $0.startDate < $1.startDate }
+            .map(Self.item)
+            .filter { hidden[$0.id] == nil }
+            .sorted { $0.start < $1.start }
 
-        guard let event = upcoming.first else {
+        let started = events.filter { $0.start <= now }
+        let nowOn = started.last
+        if ongoing != nowOn { ongoing = nowOn }
+
+        guard let item = events.first(where: { $0.start > now.addingTimeInterval(-5 * 60) }) else {
             if next != nil { next = nil }
             return
         }
-        let item = Event(id: event.eventIdentifier ?? UUID().uuidString,
-                         title: event.title ?? "Event",
-                         start: event.startDate,
-                         end: event.endDate,
-                         color: event.calendar.map { Color(cgColor: $0.cgColor) } ?? .blue,
-                         location: event.location,
-                         joinURL: Self.meetingLink(in: [event.url?.absoluteString, event.location, event.notes]))
         if next != item { next = item }
 
         let minutes = item.start.timeIntervalSince(now) / 60
@@ -314,6 +335,19 @@ final class CalendarMonitor {
         } else if minutes <= 0.5, minutes > -2, announced.insert(item.id + "|now").inserted {
             onReminder?(item, true)
         }
+    }
+
+    private static func item(_ event: EKEvent) -> Event {
+        // A repeating meeting has one identifier for every occurrence: the
+        // start time tells them apart.
+        let base = event.eventIdentifier ?? event.calendarItemIdentifier
+        return Event(id: "\(base)@\(Int(event.startDate.timeIntervalSince1970))",
+                     title: event.title ?? "Event",
+                     start: event.startDate,
+                     end: event.endDate,
+                     color: event.calendar.map { Color(cgColor: $0.cgColor) } ?? .blue,
+                     location: event.location,
+                     joinURL: meetingLink(in: [event.url?.absoluteString, event.location, event.notes]))
     }
 
     /// The first Zoom, Meet, Teams, Webex or FaceTime link in the event.

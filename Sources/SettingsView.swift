@@ -465,7 +465,7 @@ struct SettingsView: View {
                     RowLabel("Offer Do Not Disturb", symbol: "moon.fill", color: .indigo)
                 }
                 if focus.isEnabled {
-                    LabeledContent("Shortcuts") {
+                    LabeledContent {
                         switch focus.setup {
                         case .ready:
                             Label("Ready", systemImage: "checkmark.circle.fill")
@@ -482,6 +482,8 @@ struct SettingsView: View {
                                 Button("Try Again") { focus.install() }
                             }
                         }
+                    } label: {
+                        RowLabel("Shortcuts", symbol: "square.2.layers.3d.fill", color: .pink)
                     }
                 }
             }
@@ -668,6 +670,8 @@ struct SettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             state.refreshPermissions()
         }
+
+        DiskAccessSection()
     }
 
     // MARK: - Sound
@@ -777,6 +781,10 @@ struct SettingsView: View {
             Toggle("Check for updates automatically", isOn: Binding(
                 get: { updater.checksAutomatically },
                 set: { updater.setChecksAutomatically($0) }))
+            Toggle("Install updates automatically", isOn: Binding(
+                get: { updater.installsAutomatically },
+                set: { updater.setInstallsAutomatically($0) }))
+                .disabled(!updater.checksAutomatically || !updater.canInstall)
         } footer: {
             VStack(alignment: .leading, spacing: 6) {
                 footnote(updateNote(updater))
@@ -818,10 +826,19 @@ struct SettingsView: View {
                     }
                 }
             }
+            HStack(alignment: .center) {
+                RowLabel("Report a Bug", symbol: "ladybug", color: .orange)
+                Spacer(minLength: 12)
+                Button("Report a Bug\u{2026}") {
+                    state.creatingReport = true
+                    DiagnosticsReport.reportBug(vm: vm) { [state] _ in state.creatingReport = false }
+                }
+                .disabled(state.creatingReport)
+            }
         } header: {
             Text("Diagnostics")
         } footer: {
-            footnote("Measures Brim for five seconds, then saves a text file with what it has been doing since it started: CPU and memory, how often each part checks something, sleep and wake history, and recent events. It opens in Finder, in Library/Logs/Brim. No notification text, messages or file names, and it stays on your Mac unless you share it.")
+            footnote("Activity Report measures Brim for five seconds, then saves a text file with what it has been doing since it started: CPU and memory, how often each part checks something, sleep and wake history, and recent events. It opens in Finder, in Library/Logs/Brim. No notification text, messages or file names, and it stays on your Mac unless you share it. Report a Bug opens the bug form on GitHub with your Mac, macOS, Brim version and style already filled in, and makes this report for you to drag into the form. Nothing is sent until you press Submit on GitHub.")
         }
     }
 
@@ -888,7 +905,10 @@ struct SettingsView: View {
         if updater.phase == .upToDate {
             return "Brim \(Updater.currentVersion) is the latest version.\(checked)"
         }
-        return "Brim asks GitHub for the latest release and sends nothing about you. With automatic checks on, it looks once a day.\(checked)"
+        let installs = updater.installsAutomatically
+            ? " New versions install by themselves at a quiet moment (not during a call, a meeting, the teleprompter or with the panel open), and a banner tells you afterwards."
+            : " When there's a new version, a banner asks you first."
+        return "Brim asks GitHub for the latest release and sends nothing about you. With automatic checks on, it looks once a day.\(installs)\(checked)"
     }
 
     private var liveActivitiesStatus: String {
@@ -982,5 +1002,70 @@ final class SettingsWindowController {
         state.launchAtLogin = SMAppService.mainApp.status == .enabled
         NSApp.activate()
         window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+
+// MARK: - Folders Full Disk Access covers
+
+/// The folders Brim reads with Full Disk Access, and whether each one can be
+/// read right now. Since macOS 27.3 Full Disk Access can be limited to chosen
+/// folders: this says which to choose, and which feature is off without one.
+struct DiskAccessSection: View {
+    struct Folder: Identifiable {
+        let feature: String
+        let path: String
+        var id: String { path }
+        var url: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(path) }
+    }
+
+    static let folders: [Folder] = [
+        Folder(feature: "Mac notifications", path: "Library/Group Containers/group.com.apple.usernoted"),
+        Folder(feature: "iPhone notifications", path: "Library/Group Containers/group.com.apple.UserNotifications"),
+        Folder(feature: "Live Activities", path: "Library/Group Containers/group.com.apple.liveactivitiesd"),
+        Folder(feature: "Focus (Respect Focus, meetings)", path: "Library/DoNotDisturb"),
+        Folder(feature: "iPhone app names and icons", path: "Library/Daemon Containers"),
+    ]
+
+    @State private var readable: [String: Bool] = [:]
+
+    var body: some View {
+        Section {
+            ForEach(Self.folders) { folder in
+                LabeledContent {
+                    let ok = readable[folder.path]
+                    Label(ok == nil ? "Checking" : (ok == true ? "Readable" : "No access"),
+                          systemImage: ok == false ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .labelStyle(.titleAndIcon)
+                        .foregroundStyle(ok == false ? Color.orange : Color.green)
+                        .font(.callout)
+                        .fixedSize()
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(folder.feature)
+                        Text("~/" + folder.path)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        } header: {
+            Text("Folders Full Disk Access Covers")
+        } footer: {
+            Text("If you limit Brim's Full Disk Access to chosen folders, choose these. A feature whose folder says No access stays off; the rest of Brim works as usual. Brim only reads them, on your Mac.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .onAppear(perform: check)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in check() }
+    }
+
+    private func check() {
+        var result: [String: Bool] = [:]
+        for folder in Self.folders {
+            result[folder.path] = (try? FileManager.default.contentsOfDirectory(atPath: folder.url.path)) != nil
+        }
+        readable = result
     }
 }

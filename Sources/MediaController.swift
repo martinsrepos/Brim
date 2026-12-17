@@ -158,8 +158,112 @@ final class MediaController {
     /// The app the current artwork belongs to (system Now Playing).
     @ObservationIgnored private var artworkSource: String?
 
-    /// Whether the system feed is working; while it is, it's the only source.
-    private var usesSystem: Bool { adapter?.isHealthy == true }
+    /// Whether the system feed is working; while it is, it's the only source
+    /// (unless you picked Spotify or Music yourself).
+    private var usesSystem: Bool { adapter?.isHealthy == true && pinned == nil }
+
+    // MARK: Choosing the player
+
+    /// Spotify or Music, picked in the panel while something else (a video
+    /// in Safari, say) is what macOS calls Now Playing: Brim shows and
+    /// controls that app until you switch back, or it stops or quits.
+    private(set) var pinned: PlayerApp?
+
+    /// Another player with something loaded: what the panel's switch button
+    /// offers. `name` is the app's name; `player` is nil for the system's own
+    /// Now Playing (a browser, a video).
+    struct Alternative: Equatable {
+        var name: String
+        var bundleID: String
+        var player: PlayerApp?
+    }
+    private(set) var alternative: Alternative?
+
+    /// Looks for another player with a song loaded (only apps already
+    /// running are asked). Called when the panel opens, and every few seconds
+    /// while one is offered. Music and Spotify are asked off the main thread,
+    /// so the island never waits for them.
+    func refreshAlternative() {
+        guard !isDemo else { if alternative != nil { alternative = nil }; return }
+        if pinned != nil {
+            // Back to what macOS says is playing.
+            var found: Alternative?
+            if let state = lastSystemState, let title = state["title"] as? String, !title.isEmpty,
+               let id = (state["parentApplicationBundleIdentifier"] as? String) ?? (state["bundleIdentifier"] as? String),
+               id.lowercased() != pinned?.bundleID.lowercased() {
+                found = Alternative(name: Self.appName(id), bundleID: id, player: nil)
+            }
+            if found != alternative { alternative = found }
+            return
+        }
+        guard let source = systemSource?.lowercased() else {
+            if alternative != nil { alternative = nil }
+            return
+        }
+        let candidates = PlayerApp.allCases.filter { $0.bundleID.lowercased() != source && $0.isRunning }
+        guard !candidates.isEmpty else {
+            if alternative != nil { alternative = nil }
+            return
+        }
+        alternativeCheck?.cancel()
+        alternativeCheck = Task { [weak self] in
+            let loaded = await Task.detached(priority: .utility) {
+                candidates.first { Self.hasTrackLoaded($0) }
+            }.value
+            guard let self, !Task.isCancelled, self.pinned == nil else { return }
+            let found = loaded.map { Alternative(name: $0.rawValue, bundleID: $0.bundleID, player: $0) }
+            if found != self.alternative { self.alternative = found }
+        }
+    }
+    @ObservationIgnored private var alternativeCheck: Task<Void, Never>?
+
+    /// Whether the app has a song loaded (playing or paused), asked through
+    /// osascript in the background.
+    nonisolated private static func hasTrackLoaded(_ app: PlayerApp) -> Bool {
+        let script = "tell application id \"\(app.bundleID)\" to if player state is not stopped then return name of current track"
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", script]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = Pipe()
+        do { try process.run() } catch { return false }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let name = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return process.terminationStatus == 0 && !name.isEmpty
+    }
+
+    /// The switch button.
+    func switchToAlternative() {
+        guard let alternative else { return }
+        if let app = alternative.player {
+            pinned = app
+            player = app
+            systemSource = nil
+            clearState()
+            artworkFingerprint = nil
+            refresh()
+            refreshModes()
+        } else {
+            unpin()
+        }
+        refreshAlternative()
+    }
+
+    private func unpin() {
+        guard pinned != nil else { return }
+        pinned = nil
+        player = nil
+        clearState()
+        artworkFingerprint = nil
+        if usesSystem, let state = lastSystemState { applySystem(state) } else { refreshAll() }
+    }
+
+    private static func appName(_ bundleID: String) -> String {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return "Now Playing" }
+        return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+    }
 
     /// Bundle ID of whatever is playing, for the panel's header.
     var sourceBundleID: String? { systemSource ?? player?.bundleID }
@@ -233,6 +337,7 @@ final class MediaController {
     /// Called when the notch opens so the progress bar is exact.
     func syncNow() {
         guard !isDemo else { return }
+        refreshAlternative()
         refreshLoved()
         guard !usesSystem else { return }  // the system feed is already live
         if player == nil { refreshAll() } else { refresh() }
@@ -408,8 +513,14 @@ final class MediaController {
 
     private func playerChanged(_ source: PlayerApp, state: String?) {
         guard !usesSystem, !isDemo else { return }
+        // You picked one player: the other one's news doesn't change that.
+        if let pinned, source != pinned { return }
         if state == "stopped" {
             // The app may be quitting: never script it here or it would relaunch.
+            if pinned == source {
+                unpin()
+                return
+            }
             if player == source {
                 clearState()
                 player = nil
@@ -429,15 +540,21 @@ final class MediaController {
     }
 
     private func appTerminated(_ bundleID: String?) {
+        if let pinned, bundleID == pinned.bundleID { unpin(); return }
         guard !isDemo, let player, bundleID == player.bundleID else { return }
         clearState()
         self.player = nil
     }
 
     private func poll() {
+        // Now and then, whether another player has something loaded.
+        pollCount += 1
+        // (Found when the panel opens; checked here only to notice it going.)
+        if pollCount % 2 == 0, alternative != nil { refreshAlternative() }
         guard !usesSystem, !isDemo else { return }
         if player != nil && isPlaying { refresh() }
     }
+    @ObservationIgnored private var pollCount = 0
 
     // MARK: - Reading state
 
@@ -506,7 +623,13 @@ final class MediaController {
     private func applySystem(_ state: [String: Any]) {
         // Kept for when Demo Mode ends, which shows it again.
         lastSystemState = state
-        guard !isDemo else { return }
+        // The app you picked is now what macOS plays too: back to the usual way.
+        if let pinned, let id = (state["parentApplicationBundleIdentifier"] as? String) ?? (state["bundleIdentifier"] as? String),
+           id.lowercased() == pinned.bundleID.lowercased() {
+            unpin()
+            return
+        }
+        guard !isDemo, pinned == nil else { return }
         guard let title = state["title"] as? String, !title.isEmpty,
               let bundleID = state["bundleIdentifier"] as? String else {
             systemSource = nil

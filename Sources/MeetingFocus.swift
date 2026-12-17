@@ -35,18 +35,40 @@ final class MeetingFocus {
     /// Asks the island to show the prompt (set by the app).
     @ObservationIgnored var onPrompt: ((CalendarMonitor.Event) -> Void)?
 
-    /// Meetings already asked about, so each is asked once.
-    @ObservationIgnored private var asked: Set<String> = []
+    /// Meetings already asked about, so each is asked once (kept across
+    /// restarts, so an update mid-meeting doesn't ask again).
+    @ObservationIgnored private var asked: [String] = UserDefaults.standard.stringArray(forKey: "meetingFocusAsked") ?? []
     /// The meeting Brim turned Do Not Disturb on for, and when it ends.
     private(set) var turnedOnUntil: Date?
+    private(set) var turnedOnFor: String?
     @ObservationIgnored private var turnedOnAt = Date.distantPast
-
-    /// Brim turned Do Not Disturb on for the meeting going on now (the
-    /// panel's meeting card shows Turn Off).
-    var isOnForMeeting: Bool { turnedOnUntil != nil }
     /// A call was going during that meeting: its end is the meeting's end.
     @ObservationIgnored private var sawCall = false
-    @ObservationIgnored private var watcher: Timer?
+    /// Right after Brim starts, the call takes a moment to be noticed again:
+    /// no "the call ended" until then.
+    private let launchedAt = Date()
+
+    /// Brim turned Do Not Disturb on for the meeting going on now.
+    var isOnForMeeting: Bool { turnedOnUntil != nil }
+
+    /// Brim turned Do Not Disturb on for this meeting (its card shows Turn Off).
+    func isOn(for event: CalendarMonitor.Event) -> Bool {
+        guard turnedOnUntil != nil else { return false }
+        return turnedOnFor == nil || turnedOnFor == event.id
+    }
+
+    init() {
+        // Brim restarting mid-meeting (an update, say) still turns it off
+        // afterwards.
+        if let saved = UserDefaults.standard.dictionary(forKey: "meetingFocusState"),
+           let until = saved["until"] as? Date {
+            turnedOnUntil = until
+            turnedOnFor = saved["event"] as? String
+            turnedOnAt = saved["at"] as? Date ?? .distantPast
+            sawCall = saved["sawCall"] as? Bool ?? false
+            Self.note("Meeting Focus: still on from before Brim restarted, until \(until.formatted(date: .omitted, time: .shortened))\(sawCall ? ", off when the call ends" : "")")
+        }
+    }
 
     func setEnabled(_ on: Bool) {
         isEnabled = on
@@ -65,24 +87,29 @@ final class MeetingFocus {
     /// on, and whether a call is going (FaceTime, Zoom, Teams...).
     func check(next event: CalendarMonitor.Event?, focusOn: Bool, callActive: Bool) {
         let now = Date()
+        // You turned it off yourself (Control Center, the menu bar): nothing
+        // left for Brim to undo. Focus takes a few seconds to show as on.
+        if turnedOnUntil != nil, !focusOn, now.timeIntervalSince(turnedOnAt) > 20,
+           now.timeIntervalSince(launchedAt) > 20 {
+            clear()
+            Self.note("Meeting Focus: Do Not Disturb was turned off outside Brim")
+        }
         // The meeting Brim silenced is over: Do Not Disturb off again. With a
         // call, that's when the call hangs up, early or late; without one,
         // at the end time in the calendar.
-        // You turned it off yourself (Control Center, the menu bar): nothing
-        // left for Brim to undo. Focus takes a few seconds to show as on.
-        if turnedOnUntil != nil, !focusOn, now.timeIntervalSince(turnedOnAt) > 20 {
-            turnedOnUntil = nil
-            sawCall = false
-        }
         if let until = turnedOnUntil {
-            if callActive { sawCall = true }
-            let callEnded = sawCall && !callActive
+            if callActive, !sawCall {
+                sawCall = true
+                save()
+                Self.note("Meeting Focus: call noticed, Do Not Disturb goes off when it ends")
+            }
+            let settled = now.timeIntervalSince(launchedAt) > 20
+            let callEnded = sawCall && !callActive && settled
             let timeUp = !sawCall && now >= until
             if callEnded || timeUp {
-                turnedOnUntil = nil
-                sawCall = false
+                clear()
                 if focusOn { run(Self.offName) }
-                Diag.event("Meeting Focus: Do Not Disturb off (\(callEnded ? "the call ended" : "the meeting's end time"))")
+                Self.note("Meeting Focus: Do Not Disturb off (\(callEnded ? "the call ended" : "the meeting's end time"))")
             }
         }
         // Only meetings in your calendar are offered Do Not Disturb, not
@@ -92,26 +119,49 @@ final class MeetingFocus {
         let startsIn = event.start.timeIntervalSince(now)
         let halfway = event.start.addingTimeInterval(event.end.timeIntervalSince(event.start) / 2)
         guard startsIn <= 60, now < halfway, event.end > now, !asked.contains(event.id) else { return }
-        asked.insert(event.id)
+        asked.append(event.id)
+        if asked.count > 50 { asked.removeFirst(asked.count - 50) }
+        UserDefaults.standard.set(asked, forKey: "meetingFocusAsked")
         onPrompt?(event)
     }
 
     /// You said yes in the island.
-    func turnOn(until end: Date) {
+    func turnOn(for eventID: String, until end: Date) {
         run(Self.onName)
         turnedOnUntil = end
+        turnedOnFor = eventID
         turnedOnAt = Date()
         sawCall = false
-        Diag.event("Meeting Focus: Do Not Disturb on until \(end.formatted(date: .omitted, time: .shortened))")
+        save()
+        Self.note("Meeting Focus: Do Not Disturb on until \(end.formatted(date: .omitted, time: .shortened))")
     }
 
     /// The panel's Turn Off: Do Not Disturb off now, before the meeting's over.
     func turnOff() {
         guard turnedOnUntil != nil else { return }
-        turnedOnUntil = nil
-        sawCall = false
+        clear()
         run(Self.offName)
-        Diag.event("Meeting Focus: Do Not Disturb off (Turn Off in the panel)")
+        Self.note("Meeting Focus: Do Not Disturb off (Turn Off in the panel)")
+    }
+
+    private func clear() {
+        turnedOnUntil = nil
+        turnedOnFor = nil
+        sawCall = false
+        UserDefaults.standard.removeObject(forKey: "meetingFocusState")
+    }
+
+    private func save() {
+        guard let until = turnedOnUntil else { return }
+        var state: [String: Any] = ["until": until, "at": turnedOnAt, "sawCall": sawCall]
+        if let turnedOnFor { state["event"] = turnedOnFor }
+        UserDefaults.standard.set(state, forKey: "meetingFocusState")
+    }
+
+    /// Into the Notification Log (Settings › About), and the diagnostics.
+    private static func note(_ text: String) {
+        Diag.event(text)
+        NotificationLog.write(text)
     }
 
     /// The little "Brim Focus On ✓" notice Shortcuts posts each time one of
@@ -163,7 +213,7 @@ final class MeetingFocus {
                 switch result {
                 case .failure(let message):
                     self.setup = .failed(message)
-                    Diag.event("Meeting Focus: couldn't make \(name): \(message)")
+                    Self.note("Meeting Focus: couldn't make \(name): \(message)")
                 case .success(let file):
                     // Shortcuts shows the Add Shortcut sheet for it.
                     NSWorkspace.shared.open(file)

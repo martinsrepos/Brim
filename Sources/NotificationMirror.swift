@@ -359,6 +359,7 @@ final class NotificationMirror {
         var symbol = "app.badge.fill"
         var link: URL?
         var appName = app.name
+        var known = false
         // Some of macOS's own notifications arrive with no text Brim can
         // read (their words are looked up by the system as they're shown).
         // The ones Brim knows get their meaning in plain words; for any
@@ -370,6 +371,7 @@ final class NotificationMirror {
                 symbol = notice.symbol
                 link = notice.link
                 appName = notice.app
+                known = true
             } else {
                 let fields = request.keys.sorted().joined(separator: ", ")
                 NotificationLog.write("         (no text from \(bundleID); its fields: \(fields))")
@@ -387,7 +389,7 @@ final class NotificationMirror {
 
         var alert = NotchAlert(symbol: symbol, tint: .accentColor,
                                title: title, subtitle: subtitle, body: body,
-                               appIcon: link == nil ? app.icon : nil, appName: appName,
+                               appIcon: known ? nil : app.icon, appName: appName,
                                bundleID: bundleID.isEmpty ? nil : bundleID,
                                duration: 5, date: date)
         alert.link = link
@@ -451,10 +453,19 @@ struct SystemNotice {
                                 title: "No Internet on This Wi-Fi",
                                 body: "Your iPhone's Personal Hotspot is nearby. Click to choose it in Wi-Fi settings.",
                                 link: URL(string: "x-apple.systempreferences:com.apple.wifi-settings-extension"))
+        case Self.muteAlertID:
+            // macOS heard you talking while your microphone is muted in a call.
+            return SystemNotice(app: "Microphone", symbol: "mic.slash.fill",
+                                title: "Your Mic Is Muted",
+                                body: "You seem to be talking, but the call can't hear you.",
+                                link: nil)
         default:
             return nil
         }
     }
+
+    /// macOS's "you're muted" notice during a call.
+    static let muteAlertID = "com.apple.mutecontrolusernotifications"
 }
 
 /// The Focus that's on (Do Not Disturb, Work, Sleep...) and which apps it

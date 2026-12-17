@@ -44,9 +44,18 @@ final class Updater {
     private(set) var update: Release?
     private(set) var lastChecked: Date?
     private(set) var checksAutomatically: Bool
+    /// Installs a new version by itself (when nothing's going on) instead of
+    /// asking first.
+    private(set) var installsAutomatically: Bool
 
     /// Called when an automatic check finds a version you haven't been told about.
     @ObservationIgnored var onFound: ((Release) -> Void)?
+    /// Brim opened as a version it installed by itself (shown once).
+    @ObservationIgnored var onInstalled: ((String) -> Void)?
+    /// Whether restarting Brim now would interrupt you (a call, the
+    /// teleprompter, the panel open...). Set by the app.
+    @ObservationIgnored var isBusyForYou: (() -> Bool)?
+    @ObservationIgnored private var waiting: Task<Void, Never>?
 
     @ObservationIgnored private let defaults = UserDefaults.standard
     @ObservationIgnored private var loop: Task<Void, Never>?
@@ -59,6 +68,7 @@ final class Updater {
 
     private init() {
         checksAutomatically = defaults.object(forKey: "updatesCheckAutomatically") as? Bool ?? true
+        installsAutomatically = defaults.bool(forKey: "updatesInstallAutomatically")
         lastChecked = defaults.object(forKey: "updatesLastChecked") as? Date
     }
 
@@ -105,6 +115,39 @@ final class Updater {
         if on { start() } else { loop?.cancel(); loop = nil }
     }
 
+    func setInstallsAutomatically(_ on: Bool) {
+        installsAutomatically = on
+        defaults.set(on, forKey: "updatesInstallAutomatically")
+        if on, checksAutomatically, update != nil { installWhenQuiet() }
+        if !on { waiting?.cancel(); waiting = nil }
+    }
+
+    /// Called at launch: if Brim updated itself just before, say so once.
+    func announceInstalled() {
+        guard let version = defaults.string(forKey: "updatesInstalledVersion") else { return }
+        defaults.removeObject(forKey: "updatesInstalledVersion")
+        if version == Self.currentVersion { onInstalled?(version) }
+    }
+
+    /// Waits for a moment when restarting Brim interrupts nothing (checked
+    /// every few minutes), then installs.
+    private func installWhenQuiet() {
+        guard waiting == nil, canInstall, update?.dmg != nil else { return }
+        waiting = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                if self.installsAutomatically, self.update != nil, !self.isBusy, !(self.isBusyForYou?() ?? false) {
+                    self.waiting = nil
+                    self.automatic = true
+                    self.install()
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 3 * 60 * 1_000_000_000)
+            }
+        }
+    }
+    @ObservationIgnored private var automatic = false
+
     private var isDue: Bool {
         guard let lastChecked else { return true }
         return Date().timeIntervalSince(lastChecked) >= Self.interval
@@ -127,7 +170,10 @@ final class Updater {
             if let release, Self.isVersion(release.version, newerThan: Self.currentVersion) {
                 update = release
                 phase = .available
-                if !userInitiated, defaults.string(forKey: "updatesNotifiedVersion") != release.version {
+                if !userInitiated, installsAutomatically, canInstall, release.dmg != nil {
+                    // Quietly, at a good moment; a banner says so afterwards.
+                    installWhenQuiet()
+                } else if !userInitiated, defaults.string(forKey: "updatesNotifiedVersion") != release.version {
                     defaults.set(release.version, forKey: "updatesNotifiedVersion")
                     onFound?(release)
                 }
@@ -247,6 +293,7 @@ final class Updater {
             try await Self.verify(staged, release: release)
             _ = try? await Self.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", staged.path])
             _ = try FileManager.default.replaceItemAt(target, withItemAt: staged)
+            defaults.set(release.version, forKey: "updatesInstalledVersion")
 
             relaunch(target)
         } catch {
@@ -259,6 +306,12 @@ final class Updater {
             }
             appLog.error("Update failed: \(error.localizedDescription, privacy: .public)")
             phase = .failed(Self.message(for: error))
+            // An automatic install that failed: ask the usual way instead.
+            if automatic, let update, defaults.string(forKey: "updatesNotifiedVersion") != update.version {
+                defaults.set(update.version, forKey: "updatesNotifiedVersion")
+                onFound?(update)
+            }
+            automatic = false
         }
     }
 
